@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
+from typing import Any, Iterable
 import unicodedata
 
 from vi_text import find_known_locations, normalize_text, split_sentences
@@ -48,6 +50,19 @@ _LOCATION_NOISE_RE = re.compile(
 
 _PROFESSION_NOISE_RE = re.compile(
     r"\b(?:câu đùa|đùa với|hay là chuyển sang|không còn làm|đừng nói|thông tin cũ|nghề cũ)\b",
+    re.IGNORECASE,
+)
+
+# Bonus B1: dấu hiệu câu suy đoán / dự định chưa chắc chắn -> confidence thấp.
+_LOW_CONFIDENCE_RE = re.compile(
+    r"\b(?:có lẽ|hình như|chắc là|chắc sắp|đang cân nhắc|đang tính|dự định|"
+    r"nghe nói|không chắc|biết đâu|có thể sẽ|có thể mình sẽ|tương lai có thể|"
+    r"maybe|probably|might|thinking of)\b",
+    re.IGNORECASE,
+)
+
+_HIGH_CONFIDENCE_RE = re.compile(
+    r"\b(?:đính chính|không còn|chuyển sang|hiện tại|chắc chắn|nhắc lại lần cuối)\b",
     re.IGNORECASE,
 )
 
@@ -222,6 +237,110 @@ class UserProfileStore:
                 lines.append(f"- **{PROFILE_FIELDS[key]}** (`{key}`): {merged[key]}")
         content = "\n".join(lines) + "\n"
         return self.write_text(user_id, content)
+
+    # ------------------------------------------------------------------
+    # Bonus B2: Controlled memory decay (xác định theo step/tần suất)
+    # ------------------------------------------------------------------
+
+    def _meta_path_for(self, user_id: str) -> Path:
+        return self.path_for(user_id).parent / "memory_meta.json"
+
+    def read_metadata(self, user_id: str) -> dict[str, dict[str, int]]:
+        path = self._meta_path_for(user_id)
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def write_metadata(self, user_id: str, metadata: dict[str, dict[str, int]]) -> Path:
+        path = self._meta_path_for(user_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    def record_fact_touch(self, user_id: str, keys: Iterable[str], step: int) -> None:
+        valid_keys = [k for k in keys if k in PROFILE_FIELDS]
+        if not valid_keys:
+            return
+        meta = self.read_metadata(user_id)
+        for key in valid_keys:
+            entry = meta.get(key, {"last_step": step, "access_count": 0})
+            entry["last_step"] = max(int(entry.get("last_step", 0)), int(step))
+            entry["access_count"] = int(entry.get("access_count", 0)) + 1
+            meta[key] = entry
+        self.write_metadata(user_id, meta)
+
+    def apply_decay(
+        self,
+        user_id: str,
+        current_step: int,
+        half_life: float = 10.0,
+        min_strength: float = 0.35,
+        protected_fields: tuple[str, ...] = ("name",),
+    ) -> dict[str, Any]:
+        """Suy giảm bộ nhớ có kiểm soát dựa trên tuổi (current_step - last_step) và tần suất nhắc lại."""
+
+        if half_life <= 0:
+            raise ValueError("half_life must be positive")
+        existing = self.facts(user_id)
+        meta = self.read_metadata(user_id)
+        bytes_before = self.file_size(user_id)
+
+        kept: dict[str, str] = {}
+        decayed: list[str] = []
+        scores: dict[str, float] = {}
+
+        for key, value in existing.items():
+            entry = meta.get(key, {"last_step": 0, "access_count": 1})
+            last_step = int(entry.get("last_step", 0))
+            access_count = int(entry.get("access_count", 1))
+            strength = compute_decay_strength(
+                last_step=last_step,
+                access_count=access_count,
+                current_step=current_step,
+                half_life=half_life,
+            )
+            scores[key] = round(strength, 4)
+            if key not in protected_fields and strength < min_strength:
+                decayed.append(key)
+            else:
+                kept[key] = value
+
+        if decayed:
+            lines = [f"# User Profile: {normalize_text(user_id)}", ""]
+            for key in _FIELD_ORDER:
+                if key in kept:
+                    lines.append(f"- **{PROFILE_FIELDS[key]}** (`{key}`): {kept[key]}")
+            self.write_text(user_id, "\n".join(lines).rstrip() + "\n")
+            new_meta = {k: v for k, v in meta.items() if k in kept}
+            self.write_metadata(user_id, new_meta)
+
+        bytes_after = self.file_size(user_id)
+        return {
+            "kept": list(kept.keys()),
+            "decayed": decayed,
+            "scores": scores,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+        }
+
+
+def compute_decay_strength(
+    last_step: int,
+    access_count: int,
+    current_step: int,
+    half_life: float = 10.0,
+) -> float:
+    """Tính độ bền bộ nhớ theo hàm mũ có tăng cường tần suất: min(1, R * 0.5^(age / half_life))."""
+
+    age = max(0, int(current_step) - int(last_step))
+    reinforcement = min(1.35, 1.0 + 0.1 * max(0, int(access_count) - 1))
+    return min(1.0, reinforcement * (0.5 ** (age / half_life)))
 
 
 def _merge_comma_items(existing: str, incoming: str) -> str:
@@ -403,6 +522,10 @@ def _extract_profession(sentence: str) -> str | None:
             re.IGNORECASE,
         ),
         re.compile(
+            r"\bvà\s+(?:hiện\s+)?(?:đang\s+|vẫn\s+)?làm\s+([A-Za-zÀ-ỹ][A-Za-z0-9À-ỹ /+-]{1,45})",
+            re.IGNORECASE,
+        ),
+        re.compile(
             r"(?:^|\b)nghề\s+(?!nghiệp\b|hiện\b|cũ\b|mới\b|của\b|gì\b)([A-Za-zÀ-ỹ][A-Za-z0-9À-ỹ /+-]{1,45})$",
             re.IGNORECASE,
         ),
@@ -571,19 +694,25 @@ def _extract_pet(sentence: str) -> str | None:
     return None
 
 
-def extract_profile_updates(message: str) -> dict[str, str]:
-    """Trích các fact ổn định của người dùng từ văn bản hội thoại.
+def _sentence_confidence(sentence: str) -> float:
+    """Ước lượng độ tin cậy của một câu khẳng định cho Bonus B1 (confidence threshold)."""
 
-    - Bỏ qua câu hỏi.
-    - Xử lý đính chính (lấy giá trị mới nhất trong câu/lượt) và lọc nhiễu (đi họp, câu đùa).
-    - Trả về dict[str, str] chỉ chứa các field xuất hiện chắc chắn.
-    """
+    if _LOW_CONFIDENCE_RE.search(sentence):
+        return 0.45
+    if _HIGH_CONFIDENCE_RE.search(sentence):
+        return 0.95
+    return 0.90
 
-    updates: dict[str, str] = {}
+
+def extract_profile_updates_with_confidence(message: str) -> dict[str, tuple[str, float]]:
+    """Trích các fact ổn định kèm điểm tin cậy trong [0.0, 1.0] (hỗ trợ Bonus B1)."""
+
+    scored: dict[str, tuple[str, float]] = {}
     for sentence in split_sentences(message):
         if _is_question(sentence):
             continue
 
+        confidence = _sentence_confidence(sentence)
         extractors = (
             ("name", _extract_name),
             ("location", _extract_location),
@@ -598,12 +727,29 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             value = fn(sentence)
             if not value:
                 continue
-            if field_name in {"interests", "response_style"} and field_name in updates:
-                updates[field_name] = _merge_comma_items(updates[field_name], value)
+            if field_name in {"interests", "response_style"} and field_name in scored:
+                prev_val, prev_conf = scored[field_name]
+                scored[field_name] = (_merge_comma_items(prev_val, value), max(prev_conf, confidence))
             else:
-                updates[field_name] = value
+                scored[field_name] = (value, confidence)
 
-    return updates
+    return scored
+
+
+def extract_profile_updates(message: str, min_confidence: float = 0.0) -> dict[str, str]:
+    """Trích các fact ổn định của người dùng từ văn bản hội thoại.
+
+    - Bỏ qua câu hỏi.
+    - Xử lý đính chính (lấy giá trị mới nhất trong câu/lượt) và lọc nhiễu (đi họp, câu đùa).
+    - Trả về dict[str, str] chỉ chứa các field xuất hiện chắc chắn và đạt `min_confidence`.
+    """
+
+    scored = extract_profile_updates_with_confidence(message)
+    return {
+        field_name: value
+        for field_name, (value, confidence) in scored.items()
+        if confidence >= min_confidence
+    }
 
 
 def _shorten_snippet(text: str, max_chars: int = 96) -> str:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 import unicodedata
 
@@ -161,15 +163,23 @@ def format_rows(rows: list[BenchmarkRow]) -> str:
     return tabulate(table_data, headers=headers, tablefmt="github", disable_numparse=True)
 
 
-def _run_suite(title: str, dataset_path: Path, base_config) -> str:
+def _run_suite(
+    title: str,
+    dataset_path: Path,
+    base_config,
+    force_offline: bool = True,
+    max_conversations: int | None = None,
+) -> str:
     conversations = load_conversations(dataset_path)
+    if max_conversations is not None:
+        conversations = conversations[:max_conversations]
     total_turns = sum(len(c.get("turns", [])) for c in conversations)
     total_recalls = sum(len(c.get("recall_questions", [])) for c in conversations)
 
     with tempfile.TemporaryDirectory(prefix="lab18_bench_") as tmp_dir:
         suite_config = replace(base_config, state_dir=Path(tmp_dir))
-        baseline = BaselineAgent(suite_config, force_offline=True)
-        advanced = AdvancedAgent(suite_config, force_offline=True)
+        baseline = BaselineAgent(suite_config, force_offline=force_offline)
+        advanced = AdvancedAgent(suite_config, force_offline=force_offline)
         rows = [
             run_agent_benchmark("Baseline", baseline, conversations, suite_config),
             run_agent_benchmark("Advanced", advanced, conversations, suite_config),
@@ -179,26 +189,95 @@ def _run_suite(title: str, dataset_path: Path, base_config) -> str:
     return f"{header}\n{format_rows(rows)}"
 
 
-def main() -> None:
-    """Chạy cả hai suite Standard và Long-Context Stress trên state tạm độc lập."""
+def main(argv: list[str] | None = None) -> None:
+    """Chạy hai suite Standard và Long-Context Stress (mặc định offline; hỗ trợ `--live` cho Bonus B3)."""
+
+    parser = argparse.ArgumentParser(description="Day18 Track3 Memory Benchmark")
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Bonus B3: so sánh chế độ live (LLM thật qua .env) với offline trên cùng tập dữ liệu.",
+    )
+    parser.add_argument(
+        "--max-conversations",
+        type=int,
+        default=None,
+        help="Giới hạn số conversation đầu của Standard suite khi chạy thử nghiệm live.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Tuỳ chọn ghi kết quả ra file UTF-8 đồng thời in ra màn hình.",
+    )
+    args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parents[2]
     config = load_config(root)
+
+    if args.live:
+        if not config.live_mode:
+            raise SystemExit(
+                "Live mode chưa bật. Đặt LLM_PROVIDER, LLM_MODEL và LAB_FORCE_OFFLINE=0 trong .env."
+            )
+        lines: list[str] = [
+            f"=== Bonus B3 Live vs Offline Comparison "
+            f"(provider={config.model.provider}, model={config.model.model_name}) ==="
+        ]
+        t0 = time.perf_counter()
+        off_table = _run_suite(
+            "Offline Reference (same slice)",
+            config.data_dir / "conversations.json",
+            config,
+            force_offline=True,
+            max_conversations=args.max_conversations,
+        )
+        t_off = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        live_table = _run_suite(
+            f"Live Mode ({config.model.provider}:{config.model.model_name})",
+            config.data_dir / "conversations.json",
+            config,
+            force_offline=False,
+            max_conversations=args.max_conversations,
+        )
+        t_live = time.perf_counter() - t1
+
+        lines.extend(
+            [
+                off_table,
+                f"Elapsed (offline): {t_off:.2f}s",
+                "",
+                live_table,
+                f"Elapsed (live): {t_live:.2f}s",
+            ]
+        )
+        rendered = "\n".join(lines)
+        print(rendered)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered + "\n", encoding="utf-8")
+        return
 
     standard_table = _run_suite(
         "Standard Benchmark",
         config.data_dir / "conversations.json",
         config,
+        force_offline=True,
     )
     stress_table = _run_suite(
         "Long-Context Stress Benchmark",
         config.data_dir / "advanced_long_context.json",
         config,
+        force_offline=True,
     )
 
-    print(standard_table)
-    print()
-    print(stress_table)
+    rendered = f"{standard_table}\n\n{stress_table}"
+    print(rendered)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

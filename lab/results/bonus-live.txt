@@ -1,0 +1,14 @@
+=== Bonus B3 Live vs Offline Comparison (provider=ollama, model=qwen2.5:3b) ===
+=== Offline Reference (same slice) (3 conversations, 30 turns, 4 recall questions) ===
+| Agent    | Agent tokens only   | Prompt tokens processed   | Cross-session recall   | Response quality   | Memory growth (bytes)   | Compactions   |
+|----------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline | 820                 | 3628                      | 0.00                   | 1.00/5             | 0                       | 0             |
+| Advanced | 889                 | 6744                      | 1.00                   | 5.00/5             | 491                     | 0             |
+Elapsed (offline): 0.15s
+
+=== Live Mode (ollama:qwen2.5:3b) (3 conversations, 30 turns, 4 recall questions) ===
+| Agent    | Agent tokens only   | Prompt tokens processed   | Cross-session recall   | Response quality   | Memory growth (bytes)   | Compactions   |
+|----------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline | 1501                | 11311                     | 0.12                   | 1.69/5             | 0                       | 0             |
+| Advanced | 1351                | 14602                     | 1.00                   | 5.00/5             | 491                     | 0             |
+Elapsed (live): 146.65s

@@ -1,0 +1,19 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.8, pytest-8.4.2, pluggy-1.7.0 -- D:\LAB18\K5-L3A-Track3-Day18-TranDucManh-2A202603615-MemorySystems4Agent\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\LAB18\K5-L3A-Track3-Day18-TranDucManh-2A202603615-MemorySystems4Agent
+configfile: lab\config\pytest.ini
+collecting ... collected 2 items
+
+lab/tests/student/test_bonus.py::test_b1_confidence_threshold_filters_speculative_facts_before_vs_after PASSED [ 50%]
+lab/tests/student/test_bonus.py::test_b2_controlled_memory_decay_reinforcement_and_false_forgetting_risk PASSED [100%]
+
+============================== 2 passed in 0.36s ==============================
+
+=== BONUS B1: CONFIDENCE THRESHOLD COMPARISON ===
+BEFORE (threshold=0.0): response=Theo hồ sơ đã lưu: Nơi ở hiện tại: Singapore; Nghề nghiệp hiện tại: data scientist. | filtered=0
+AFTER  (threshold=0.7): response=Theo hồ sơ đã lưu: Nơi ở hiện tại: Huế; Nghề nghiệp hiện tại: backend engineer. | filtered=2
+
+=== BONUS B2: CONTROLLED MEMORY DECAY COMPARISON ===
+At step=22 (protected=name): {'kept': ['name', 'location'], 'decayed': ['favorite_drink', 'favorite_food'], 'scores': {'name': 0.2333, 'location': 0.8002, 'favorite_drink': 0.2333, 'favorite_food': 0.2333}, 'bytes_before': 235, 'bytes_after': 116}
+At step=60 (protected=none, false-forgetting risk): {'kept': [], 'decayed': ['name', 'location'], 'scores': {'name': 0.0167, 'location': 0.0575}, 'bytes_before': 116, 'bytes_after': 25}

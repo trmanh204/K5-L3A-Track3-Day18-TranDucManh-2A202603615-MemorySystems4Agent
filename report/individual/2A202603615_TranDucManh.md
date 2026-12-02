@@ -114,9 +114,10 @@ Kết quả chạy thật từ `python lab/src/benchmark.py` (lưu nguyên văn 
 - **Bằng chứng log chạy thật:**
   - `lab/tools/check_frozen.py`: `FROZEN OK: 39/39 protected files match.`
   - `lab/results/pytest-core.txt`: `27 passed` (exit code 0).
-  - `lab/results/pytest-student.txt`: `6 passed` (exit code 0).
+  - `lab/results/pytest-student.txt`: `8 passed` (6 test cốt lõi/ngoài dataset trong `test_agents.py` + 2 test đối chứng bonus trong `test_bonus.py`, exit code 0).
   - `lab/results/benchmark.txt`: đủ 2 bảng Standard & Stress, 2 agent, 6 cột, lặp lại giống hệt qua 2 lần chạy.
-  - Tổng hợp `python lab/tools/test_lab.py -q`: `53 passed` (20 hạ tầng/frozen + 27 autograder + 6 student).
+  - `lab/results/bonus-offline.txt` & `lab/results/bonus-live.txt`: bằng chứng đối chứng riêng cho Bonus B1, B2 và B3 (đã loại sạch secret).
+  - Tổng hợp `python lab/tools/test_lab.py -q`: `55 passed` (20 hạ tầng/frozen + 27 autograder + 8 student/bonus) hoàn toàn offline trong `.venv` core.
 
 ### 3. Một lỗi thực tế đã phát hiện, cách sửa và kiểm lại
 - **Lỗi phát hiện:** Khi chạy benchmark lần đầu sau khi 27/27 autograder test pass, Cross-session recall của Advanced trên Standard chỉ đạt `0.93` và trên Stress chỉ đạt `0.67`. Kiểm tra trực tiếp file `User.md` sau chạy phát hiện hai câu hỏi recall dạng mệnh lệnh kết thúc bằng dấu chấm (không có `?`) như `"Nhắc lại giúp mình: tên, nơi ở hiện tại, nghề nghiệp hiện tại..."` và `"...mình nuôi con gì."` đã lọt qua hàm `_is_question()` (do trước đó cho phép câu có dấu `:` đi qua). Hậu quả là `_extract_profession` khớp cụm `"nghề nghiệp hiện tại"` thành `"nghiệp hiện"` (ghi đè `"MLOps engineer"`) và `_extract_pet` khớp `"nuôi con gì"` thành `"gì"` (ghi đè `"corgi tên Bơ"`).
@@ -129,9 +130,43 @@ Kết quả chạy thật từ `python lab/src/benchmark.py` (lưu nguyên văn 
 
 ## Bonus và tự đánh giá
 
-- **Trạng thái phần Bonus:** Chưa thực hiện trong phiên bản core 100 điểm này (sẽ tách riêng nếu bổ sung B1–B3 sau).
+Tất cả 3 mở rộng Bonus (`B1`, `B2`, `B3`) được tách riêng khỏi phần bắt buộc; toàn bộ 100 điểm core và 55/55 test trong `.venv` vẫn chạy hoàn toàn offline, không yêu cầu người chấm có API key hay cài thư viện live.
 
-### Tự chấm điểm phần bắt buộc (C1–C10 / 100)
+### B1 — Confidence Threshold (+3 điểm · Log: `lab/results/bonus-offline.txt`)
+- **Cơ chế:** `extract_profile_updates_with_confidence()` (`lab/src/memory_store.py`) chấm điểm tin cậy trong `[0.0, 1.0]` cho từng fact trích xuất: phát biểu khẳng định/đính chính rõ ràng đạt `0.90–0.95`, còn phát biểu suy đoán/dự định chưa chắc chắn (`"có thể mình sẽ..."`, `"đang tính..."`, `"chưa chắc..."`, `"hình như..."`) nhận `0.45`. Trong `AdvancedAgent._extract_and_persist_profile()`, chỉ các fact có `confidence >= config.confidence_threshold` (mặc định `0.7`) mới được ghi vào `User.md`; fact bị chặn được ghi vào `filtered_facts_log`.
+- **Đối chứng trước / sau (`test_b1_confidence_threshold_filters_speculative_facts_before_vs_after`):**
+  - *Trước (`threshold=0.0`):* câu suy đoán `"Có thể mình sẽ chuyển sang sống ở Singapore năm sau. Đang tính chuyển sang làm data scientist nhưng chưa chắc."` ghi đè mất fact thật (`Huế`, `backend engineer`), khiến agent trả lời sai thành `Singapore; data scientist` (`filtered=0`).
+  - *Sau (`threshold=0.7`):* lọc bỏ cả 2 fact suy đoán (`filtered=2`), giữ nguyên fact thật (`Huế; backend engineer`) mà không ảnh hưởng recall của phần core.
+
+### B2 — Controlled Memory Decay (+3 điểm · Log: `lab/results/bonus-offline.txt`)
+- **Cơ chế:** `UserProfileStore` lưu metadata truy cập xác định theo bước (`last_step`, `access_count`) vào sidecar `memory_meta.json` (không làm bẩn `User.md`). Hàm `compute_decay_strength(last_step, access_count, current_step, half_life)` tính độ bền theo công thức mũ có tăng cường tần suất:
+  $$s(t) = \min\!\left(1.0,\; \min(1.35,\; 1 + 0.1 \cdot (\text{count} - 1)) \times 0.5^{\Delta t / T_{1/2}}\right)$$
+  Khi gọi `apply_memory_decay(user_id, current_step, half_life=10.0, min_strength=0.35, protected_fields=("name",))`, các fact không nằm trong `protected_fields` và có $s(t) < 0.35$ sẽ bị loại khỏi `User.md`.
+- **Đối chứng xác định (`test_b2_controlled_memory_decay_reinforcement_and_false_forgetting_risk`):**
+  - *Tại `step=22` (`protected_fields=("name",)`):* `location` được nhắc lại định kỳ nên đạt độ bền `0.8002` (giữ lại), `name` được bảo vệ (giữ lại), trong khi `favorite_drink` và `favorite_food` không được nhắc lại từ `step=1` tụt xuống `0.2333 < 0.35` và bị loại — kích thước `User.md` giảm từ `235` → `116` bytes (**giảm 50.6%**).
+  - *Nguy cơ quên fact còn đúng (false forgetting):* khi thử bỏ bảo vệ `protected_fields=()` ở `step=60`, cả `name` (`0.0167`) và `location` (`0.0575`) đều bị xóa (`116` → `25` bytes) dù tên người dùng thực tế không hề thay đổi. Vì vậy trong thực tế cần tách riêng trường bất biến/bền vững (`name`) khỏi sở thích dễ lỗi thời.
+
+### B3 — Live Mode với LLM thật (+4 điểm · Log: `lab/results/bonus-live.txt`)
+- **Cơ chế & cách tái hiện:**
+  - `BaselineAgent._maybe_build_langchain_agent()` dùng `build_chat_model(config.model)` + `create_agent` + `InMemorySaver` (chỉ nhớ trong `thread_id`); `AdvancedAgent._maybe_build_langchain_agent()` khởi tạo `build_chat_model(config.model)` kèm công cụ đọc/ghi `User.md`, `InMemorySaver`, tiêm `User.md` + `summary` từ `CompactMemoryManager` vào system prompt và đọc token thật qua `input_tokens_from_usage()`.
+  - Toàn bộ import LangChain/LangGraph đều lazy; khi `force_offline=True` hoặc `live_mode=False`, không import SDK live và không gọi mạng.
+  - Cài `lab/config/requirements-live.txt` trong môi trường riêng (`E:\venvs\lab18-live`), chạy Ollama local trên ổ `E:\` với model `qwen2.5:3b` (`LAB_FORCE_OFFLINE=0`, `LLM_PROVIDER=ollama`, `LLM_MODEL=qwen2.5:3b`, `OLLAMA_BASE_URL=http://localhost:11434` trong `.env` không commit).
+  - Lệnh tái hiện: `E:\venvs\lab18-live\Scripts\python.exe lab/src/benchmark.py --live --max-conversations 3 --output lab/results/bonus-live.txt`.
+- **Bảng đối chứng Offline vs Live (`ollama:qwen2.5:3b`, 3 conversations đầu = 30 turns, 4 recall questions gồm tên, đồ uống, style và đính chính nơi ở `Đà Nẵng → Huế`):**
+
+| Chế độ | Agent | Agent tokens only | Prompt tokens processed | Cross-session recall | Response quality | Memory growth (bytes) | Compactions | Thời gian |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Offline | Baseline | 820 | 3628 | 0.00 | 1.00/5 | 0 | 0 | 0.15s |
+| Offline | Advanced | 889 | 6744 | 1.00 | 5.00/5 | 491 | 0 | 0.15s |
+| **Live (`qwen2.5:3b`)** | **Baseline** | **1501** | **11311** | **0.12** | **1.69/5** | **0** | **0** | **146.65s** |
+| **Live (`qwen2.5:3b`)** | **Advanced** | **1351** | **14602** | **1.00** | **5.00/5** | **491** | **0** | **146.65s** |
+
+- **Phân tích đối chứng, chi phí và rủi ro:**
+  - *Recall thực tế & giới hạn so khớp chuỗi:* `Advanced Live` đạt `1.00` (`5.00/5`) trên cả 4 câu recall (bao gồm cập nhật nơi ở sang `Huế` mà không bị lẫn `Đà Nẵng`). Đáng chú ý, `Baseline Live` đạt `0.12` (thay vì `0.00` như offline) vì khi được hỏi về style ở thread mới, LLM thật trả lời lịch sự chung chung có chứa cụm *"ngắn gọn"*, vô tình khớp 1 chuỗi con (`0.5 / 4 = 0.125`) — minh chứng rõ hạn chế của phép chấm substring.
+  - *Sai lệch giữa `estimate_tokens` và tokenizer thật:* Prompt tokens thật do Ollama báo về lớn hơn `2.16×–3.12×` so với ước lượng offline (`11,311` vs `3,628` ở Baseline; `14,602` vs `6,744` ở Advanced) do bao gồm system prompt, chat template và câu trả lời tự nhiên dài hơn của LLM. Tuy nhiên `Advanced Live` lại sinh ít `Agent tokens only` hơn `Baseline Live` (`1,351` vs `1,501`) vì đã tuân theo `response_style: ngắn gọn` lưu trong `User.md`.
+  - *Chi phí & rủi ro:* Chạy local Ollama tốn **\$0 phí API** và không gửi dữ liệu người dùng lên máy chủ ngoài (giảm rủi ro lộ dữ liệu cá nhân), nhưng độ trễ cao hơn ~978× so với offline (`146.65s` vs `0.15s`, chiếm ~2.17 GB / 4 GB VRAM trên RTX 3050), đầu ra không hoàn toàn xác định giữa các mô hình khác nhau và model nhỏ 3B có thể diễn đạt dài hoặc tự suy đoán nếu system prompt không chặt.
+
+### Tự chấm điểm phần bắt buộc (C1–C10 / 100) và Bonus riêng (B1–B3 / 10)
 
 | Mã | Tiêu chí | Điểm tối đa | Tự đánh giá | Ghi chú bằng chứng |
 |---|---|---:|---:|---|
@@ -143,9 +178,13 @@ Kết quả chạy thật từ `python lab/src/benchmark.py` (lưu nguyên văn 
 | C6 | Correction, nhiễu, tách user | 10 | 10 | Pass `cp3` + 2 test ngoài dataset, kiểm tra trực tiếp `User.md` |
 | C7 | Định nghĩa 6 chỉ số & công thức quality | 10 | 10 | `benchmark.py`, pass `cp4`, ghi rõ công thức & giới hạn |
 | C8 | Giao thức benchmark thống nhất | 10 | 10 | Pass spy test `cp4`, chạy lại 2 lần cho kết quả giống hệt |
-| C9 | 4 test cá nhân có assertion thật | 5 | 5 | 6 test (4 cốt lõi + 2 mở rộng) trong `test_agents.py`, pass 6/6 |
+| C9 | 4 test cá nhân có assertion thật | 5 | 5 | 6 test trong `test_agents.py` (+ 2 test bonus trong `test_bonus.py`), pass 8/8 |
 | C10 | Báo cáo và log bằng chứng | 10 | 10 | Đúng tên file, đầy đủ mục, log thật trong `lab/results/`, `FROZEN OK` |
-| | **Tổng bắt buộc** | **100** | **100** | **Bonus: 0/10 (chưa thực hiện ở mốc core)** |
+| | **Tổng bắt buộc** | **100** | **100** | |
+| B1 | Confidence threshold có tác dụng | +3 | +3 | `extract_profile_updates_with_confidence`, đối chứng `0.0` vs `0.7` trong `bonus-offline.txt` |
+| B2 | Memory decay có kiểm soát | +3 | +3 | `compute_decay_strength` & `apply_memory_decay`, test xác định + phân tích false forgetting |
+| B3 | Live mode | +4 | +4 | `ollama:qwen2.5:3b`, đối chứng offline/live trong `bonus-live.txt`, core không cần API key |
+| | **Tổng bonus riêng** | **+10** | **+10** | Ghi tách riêng khỏi 100 điểm bắt buộc |
 
 ---
 
